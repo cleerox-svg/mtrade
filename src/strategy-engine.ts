@@ -707,8 +707,11 @@ export async function runSetupStateMachine(
         }
       }
 
-      // Create setup if none exists and London hasn't closed yet or we're still in window
+      // Create setup if none exists. Never after 3PM ET: the expiry check above
+      // would expire it on the next tick, so a new one was created and expired
+      // every other tick until midnight ET (each firing an 'approaching' alert).
       if (!setup) {
+        if (etHour >= 15) continue;
         const result = await env.DB.prepare(
           `INSERT INTO setups (instrument_id, date, phase, status, user_id)
            VALUES (?, ?, 0, 'forming', 'system')`
