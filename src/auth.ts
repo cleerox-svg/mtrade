@@ -10,7 +10,61 @@ function getRedirectUri(request: Request): string {
   return `${url.origin}/auth/callback`;
 }
 
+export const OAUTH_STATE_COOKIE = 'mtrade_oauth_state';
+const OAUTH_STATE_MAX_AGE_S = 600;
+
+// Scoped to the callback path so the state cookie is only ever sent there.
+function stateCookie(value: string, maxAge: number): string {
+  return `${OAUTH_STATE_COOKIE}=${value}; Path=/auth/callback; HttpOnly; Secure; SameSite=Lax; Max-Age=${maxAge}`;
+}
+const CLEAR_STATE_COOKIE = stateCookie('', 0);
+
+function base64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+/** 256-bit random OAuth state, base64url. */
+export function generateOAuthState(): string {
+  return base64Url(crypto.getRandomValues(new Uint8Array(32)));
+}
+
+/** Constant-time string compare (time depends only on the lengths). */
+export function timingSafeEqualStr(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  const x = enc.encode(a);
+  const y = enc.encode(b);
+  let diff = x.length ^ y.length;
+  const n = Math.max(x.length, y.length);
+  for (let i = 0; i < n; i++) diff |= (x[i] ?? 0) ^ (y[i] ?? 0);
+  return diff === 0;
+}
+
+/** Canonical form for matching and storing emails. */
+export function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+function readCookie(request: Request, name: string): string | null {
+  const header = request.headers.get('Cookie');
+  if (!header) return null;
+  for (const part of header.split(';')) {
+    const c = part.trim();
+    if (c.startsWith(`${name}=`)) return c.substring(name.length + 1);
+  }
+  return null;
+}
+
+function failure(body: string, status: number, contentType = 'text/plain; charset=utf-8'): Response {
+  return new Response(body, {
+    status,
+    headers: { 'Content-Type': contentType, 'Set-Cookie': CLEAR_STATE_COOKIE },
+  });
+}
+
 export function handleGoogleRedirect(request: Request, env: Env): Response {
+  const state = generateOAuthState();
   const params = new URLSearchParams({
     client_id: env.GOOGLE_CLIENT_ID,
     redirect_uri: getRedirectUri(request),
@@ -18,18 +72,33 @@ export function handleGoogleRedirect(request: Request, env: Env): Response {
     scope: 'email profile',
     access_type: 'offline',
     prompt: 'consent',
+    state,
   });
 
-  return Response.redirect(`${GOOGLE_AUTH_URL}?${params.toString()}`, 302);
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: `${GOOGLE_AUTH_URL}?${params.toString()}`,
+      'Set-Cookie': stateCookie(state, OAUTH_STATE_MAX_AGE_S),
+    },
+  });
 }
 
 export async function handleCallback(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const code = url.searchParams.get('code');
   const error = url.searchParams.get('error');
+  const returnedState = url.searchParams.get('state');
+  const expectedState = readCookie(request, OAUTH_STATE_COOKIE);
+
+  // CSRF / login-CSRF guard: the state Google echoes back must match the
+  // one we set in this browser. Missing on either side is a rejection.
+  if (!returnedState || !expectedState || !timingSafeEqualStr(returnedState, expectedState)) {
+    return failure('Authentication failed', 400);
+  }
 
   if (error || !code) {
-    return new Response('Authentication failed', { status: 400 });
+    return failure('Authentication failed', 400);
   }
 
   // Exchange code for tokens
@@ -46,7 +115,7 @@ export async function handleCallback(request: Request, env: Env): Promise<Respon
   });
 
   if (!tokenRes.ok) {
-    return new Response('Failed to exchange authorization code', { status: 500 });
+    return failure('Failed to exchange authorization code', 500);
   }
 
   const tokens: { access_token: string } = await tokenRes.json();
@@ -57,21 +126,35 @@ export async function handleCallback(request: Request, env: Env): Promise<Respon
   });
 
   if (!profileRes.ok) {
-    return new Response('Failed to fetch user profile', { status: 500 });
+    return failure('Failed to fetch user profile', 500);
   }
 
-  const profile: { id: string; email: string; name: string; picture: string } = await profileRes.json();
+  const profile: {
+    id: string;
+    email?: string;
+    name: string;
+    picture: string;
+    verified_email?: boolean;
+    email_verified?: boolean;
+  } = await profileRes.json();
 
-  // Check if email is allowed
+  // Only a Google-verified address may match the invite list.
+  const verified = profile.verified_email === true || profile.email_verified === true;
+  const email = typeof profile.email === 'string' ? normalizeEmail(profile.email) : '';
+  if (!verified || !email || !profile.id) {
+    return failure(forbiddenPage(), 403, 'text/html; charset=utf-8');
+  }
+
+  // Case-insensitive match (served by idx_allowed_emails_email_nocase) so
+  // invites stored before emails were normalized still work; an exact
+  // lowercase row wins if both spellings exist.
   const allowed = await env.DB.prepare(
-    'SELECT email, role FROM allowed_emails WHERE email = ?'
-  ).bind(profile.email).first<{ email: string; role: string }>();
+    `SELECT email, role FROM allowed_emails WHERE email = ? COLLATE NOCASE
+     ORDER BY (email = ?) DESC LIMIT 1`
+  ).bind(email, email).first<{ email: string; role: string }>();
 
   if (!allowed) {
-    return new Response(forbiddenPage(), {
-      status: 403,
-      headers: { 'Content-Type': 'text/html; charset=utf-8' },
-    });
+    return failure(forbiddenPage(), 403, 'text/html; charset=utf-8');
   }
 
   // Upsert user
@@ -84,7 +167,7 @@ export async function handleCallback(request: Request, env: Env): Promise<Respon
       name = excluded.name,
       avatar_url = excluded.avatar_url,
       role = excluded.role
-  `).bind(userId, profile.id, profile.email, profile.name, profile.picture, allowed.role).run();
+  `).bind(userId, profile.id, email, profile.name ?? null, profile.picture ?? null, allowed.role).run();
 
   // Fetch the upserted user to get the actual id
   const user = await env.DB.prepare(
@@ -92,7 +175,7 @@ export async function handleCallback(request: Request, env: Env): Promise<Respon
   ).bind(profile.id).first<User>();
 
   if (!user) {
-    return new Response('Failed to create user', { status: 500 });
+    return failure('Failed to create user', 500);
   }
 
   // Issue JWT
@@ -101,13 +184,10 @@ export async function handleCallback(request: Request, env: Env): Promise<Respon
     env.JWT_SECRET
   );
 
-  return new Response(null, {
-    status: 302,
-    headers: {
-      Location: '/app',
-      'Set-Cookie': `mtrade_session=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${7 * 24 * 60 * 60}`,
-    },
-  });
+  const headers = new Headers({ Location: '/app' });
+  headers.append('Set-Cookie', `mtrade_session=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${7 * 24 * 60 * 60}`);
+  headers.append('Set-Cookie', CLEAR_STATE_COOKIE);
+  return new Response(null, { status: 302, headers });
 }
 
 export function handleLogout(): Response {
