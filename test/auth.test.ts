@@ -159,3 +159,66 @@ test('timingSafeEqualStr and normalizeEmail', () => {
   assert.equal(timingSafeEqualStr('', ''), true);
   assert.equal(normalizeEmail('  A@B.Com '), 'a@b.com');
 });
+
+function seedUser(id: string, googleId: string | null, email: string, role = 'user') {
+  d1.db.prepare('INSERT INTO users (id, google_id, email, name, avatar_url, role) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(id, googleId, email, 'Old', '', role);
+}
+
+function sessionSub(res: Response): string {
+  const cookie = setCookies(res).find((c) => c.startsWith('mtrade_session='))!;
+  const jwt = cookie.slice('mtrade_session='.length).split(';')[0];
+  const payload = JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString('utf8')) as { sub: string; email: string };
+  return payload.sub;
+}
+
+test('two users rows differing only by email case can both sign in (no UNIQUE 500)', async () => {
+  // State migration 0015 can leave behind: its OR IGNORE skipped the mixed-case row.
+  seedUser('u-lower', 'g-lower', 'invited@example.com');
+  seedUser('u-mixed', 'g-mixed', 'Invited@Example.com');
+
+  profile = { id: 'g-mixed', email: 'Invited@Example.com', name: 'Mixed', picture: '', verified_email: true };
+  const r1 = await callback({ code: 'c', state: 's1' }, 's1');
+  assert.equal(r1.status, 302);
+  assert.equal(sessionSub(r1), 'u-mixed');
+  const mixed = d1.db.prepare('SELECT email, name FROM users WHERE id = ?').get('u-mixed') as { email: string; name: string };
+  assert.equal(mixed.email, 'Invited@Example.com', 'keeps its stored email when the normalized one is taken');
+  assert.equal(mixed.name, 'Mixed', 'other fields still update');
+
+  profile = { id: 'g-lower', email: 'invited@example.com', name: 'Lower', picture: '', verified_email: true };
+  const r2 = await callback({ code: 'c', state: 's1' }, 's1');
+  assert.equal(r2.status, 302);
+  assert.equal(sessionSub(r2), 'u-lower');
+
+  // Signing in again (nothing changed) still works.
+  assert.equal((await callback({ code: 'c', state: 's1' }, 's1')).status, 302);
+  profile = { id: 'g-mixed', email: 'Invited@Example.com', name: 'Mixed', picture: '', verified_email: true };
+  assert.equal(sessionSub(await callback({ code: 'c', state: 's1' }, 's1')), 'u-mixed');
+  const n = d1.db.prepare('SELECT COUNT(*) AS n FROM users').get() as { n: number };
+  assert.equal(n.n, 2);
+});
+
+test('a mixed-case row normalizes its email once the lowercase form is free', async () => {
+  seedUser('u-mixed', 'g-1', 'Invited@Example.com');
+  const res = await callback({ code: 'c', state: 's1' }, 's1');
+  assert.equal(res.status, 302);
+  assert.equal(sessionSub(res), 'u-mixed');
+  const u = d1.db.prepare('SELECT email FROM users WHERE id = ?').get('u-mixed') as { email: string };
+  assert.equal(u.email, 'invited@example.com');
+});
+
+test('a new Google id links to the existing row matched case-insensitively by email', async () => {
+  seedUser('u-old', 'g-old', 'Invited@Example.com');
+  const res = await callback({ code: 'c', state: 's1' }, 's1'); // profile id g-1
+  assert.equal(res.status, 302);
+  assert.equal(sessionSub(res), 'u-old');
+  const rows = d1.db.prepare('SELECT id, google_id, email FROM users').all() as Array<{ id: string; google_id: string; email: string }>;
+  assert.deepEqual(rows.map((r) => ({ ...r })), [{ id: 'u-old', google_id: 'g-1', email: 'invited@example.com' }]);
+});
+
+test('the users email fallback lookup is served by the NOCASE index', () => {
+  const plan = d1.db
+    .prepare(`EXPLAIN QUERY PLAN SELECT id, google_id, email, name, avatar_url, role FROM users WHERE email = ?1 COLLATE NOCASE ORDER BY (email = ?1) DESC, created_at, id LIMIT 1`)
+    .all('a@b.c') as Array<{ detail: string }>;
+  assert.ok(plan.some((r) => r.detail.includes('idx_users_email_nocase')), JSON.stringify(plan));
+});

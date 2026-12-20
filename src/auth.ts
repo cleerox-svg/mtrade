@@ -46,6 +46,84 @@ export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
 
+export interface SignInProfile {
+  googleId: string;
+  /** Already normalized with normalizeEmail. */
+  email: string;
+  name: string | null;
+  avatarUrl: string | null;
+  role: string;
+}
+
+type SignInUser = Pick<User, 'id' | 'email' | 'name' | 'role'>;
+type StoredUser = { id: string; google_id: string | null; email: string | null; name: string | null; avatar_url: string | null; role: string | null };
+
+const USER_COLS = 'id, google_id, email, name, avatar_url, role';
+
+/**
+ * Finds or creates the users row for a verified, invited Google sign-in.
+ * Lookup: by google_id (UNIQUE index), else case-insensitively by email
+ * (idx_users_email_nocase; an exact match wins). It never fails on the
+ * UNIQUE(email) constraint: rows that differ only by case can exist (migration
+ * 0015's OR IGNORE skipped them), so an existing row keeps its stored email when
+ * another row already holds the normalized one. The update is skipped when
+ * nothing changed.
+ */
+export async function upsertSignInUser(db: D1Database, p: SignInProfile): Promise<SignInUser | null> {
+  // Two passes: a concurrent first sign-in can win the INSERT race, in which
+  // case the second pass finds its row.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const existing =
+      (await db.prepare(`SELECT ${USER_COLS} FROM users WHERE google_id = ?`).bind(p.googleId).first<StoredUser>()) ??
+      (await db
+        .prepare(
+          `SELECT ${USER_COLS} FROM users WHERE email = ?1 COLLATE NOCASE
+           ORDER BY (email = ?1) DESC, created_at, id LIMIT 1`
+        )
+        .bind(p.email)
+        .first<StoredUser>());
+
+    if (existing) {
+      if (
+        existing.google_id === p.googleId &&
+        existing.email === p.email &&
+        existing.name === p.name &&
+        existing.avatar_url === p.avatarUrl &&
+        existing.role === p.role
+      ) {
+        return { id: existing.id, email: existing.email, name: existing.name ?? '', role: existing.role ?? 'user' };
+      }
+      // One statement, so the conflict check and the write are atomic. The
+      // email moves to the normalized form only if no other row holds it.
+      const updated = await db
+        .prepare(
+          `UPDATE OR IGNORE users SET
+             google_id = ?3,
+             email = CASE WHEN EXISTS (SELECT 1 FROM users WHERE email = ?1 AND id <> ?2) THEN email ELSE ?1 END,
+             name = ?4, avatar_url = ?5, role = ?6
+           WHERE id = ?2
+           RETURNING id, email, name, role`
+        )
+        .bind(p.email, existing.id, p.googleId, p.name, p.avatarUrl, p.role)
+        .first<SignInUser>();
+      if (updated) return updated;
+      continue; // row vanished, or a concurrent sign-in took its google_id
+    }
+
+    const inserted = await db
+      .prepare(
+        `INSERT INTO users (id, google_id, email, name, avatar_url, role)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT DO NOTHING
+         RETURNING id, email, name, role`
+      )
+      .bind(crypto.randomUUID(), p.googleId, p.email, p.name, p.avatarUrl, p.role)
+      .first<SignInUser>();
+    if (inserted) return inserted;
+  }
+  return null;
+}
+
 function readCookie(request: Request, name: string): string | null {
   const header = request.headers.get('Cookie');
   if (!header) return null;
@@ -157,22 +235,13 @@ export async function handleCallback(request: Request, env: Env): Promise<Respon
     return failure(forbiddenPage(), 403, 'text/html; charset=utf-8');
   }
 
-  // Upsert user
-  const userId = crypto.randomUUID();
-  await env.DB.prepare(`
-    INSERT INTO users (id, google_id, email, name, avatar_url, role)
-    VALUES (?, ?, ?, ?, ?, ?)
-    ON CONFLICT(google_id) DO UPDATE SET
-      email = excluded.email,
-      name = excluded.name,
-      avatar_url = excluded.avatar_url,
-      role = excluded.role
-  `).bind(userId, profile.id, email, profile.name ?? null, profile.picture ?? null, allowed.role).run();
-
-  // Fetch the upserted user to get the actual id
-  const user = await env.DB.prepare(
-    'SELECT * FROM users WHERE google_id = ?'
-  ).bind(profile.id).first<User>();
+  const user = await upsertSignInUser(env.DB, {
+    googleId: profile.id,
+    email,
+    name: profile.name ?? null,
+    avatarUrl: profile.picture ?? null,
+    role: allowed.role,
+  });
 
   if (!user) {
     return failure('Failed to create user', 500);
