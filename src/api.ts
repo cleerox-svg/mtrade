@@ -5,6 +5,13 @@ import { invalidateStrategyConfigCache } from './strategy-engine';
 
 type Json = (data: unknown, status?: number) => Response;
 
+/** Bound a `days` query param to 1..366 (default 30); NaN/negatives fall back. */
+function clampDays(raw: string | null): number {
+  const n = parseInt(raw || '30', 10);
+  if (!Number.isFinite(n) || n < 1) return 30;
+  return Math.min(n, 366);
+}
+
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
@@ -278,7 +285,7 @@ export async function handleApiRoutes(
   if (alphaAccountMatch && method === 'PUT') {
     const id = alphaAccountMatch[1];
     const body = await request.json<Record<string, unknown>>();
-    await env.DB.prepare(
+    const result = await env.DB.prepare(
       `UPDATE alpha_accounts SET label = ?, account_size = ?, account_type = ?, drawdown_type = ?,
        drawdown_limit = ?, profit_target = ?, max_contracts = ?, scaling_limit = ?, is_active = ?
        WHERE id = ? AND user_id = ?`
@@ -287,6 +294,8 @@ export async function handleApiRoutes(
       body.drawdown_limit, body.profit_target, body.max_contracts,
       body.scaling_limit, body.is_active ?? 1, id, user.sub
     ).run();
+    // Not owned (or not found): 404, never confirm another user's id exists.
+    if (!result.meta.changes) return json({ error: 'Account not found' }, 404);
     invalidateStrategyConfigCache();
     return json({ ok: true });
   }
@@ -295,28 +304,44 @@ export async function handleApiRoutes(
   const dailyPnlMatch = path.match(/^\/api\/alpha\/(\d+)\/daily-pnl$/);
   if (dailyPnlMatch && method === 'GET') {
     const accountId = dailyPnlMatch[1];
-    const days = parseInt(url.searchParams.get('days') || '30', 10);
-    const { results } = await env.DB.prepare(
-      `SELECT * FROM alpha_daily_pnl WHERE alpha_account_id = ?
-       ORDER BY date DESC LIMIT ?`
-    ).bind(accountId, days).all();
-    return json(results);
+    const days = clampDays(url.searchParams.get('days'));
+    // One round trip: the ownership probe (PK seek) decides 404, and the P&L
+    // read repeats the ownership predicate so it can never return another
+    // user's rows. Served by UNIQUE(alpha_account_id, date).
+    const [owned, pnl] = await env.DB.batch([
+      env.DB.prepare(
+        'SELECT 1 AS ok FROM alpha_accounts WHERE id = ? AND user_id = ?'
+      ).bind(accountId, user.sub),
+      env.DB.prepare(
+        `SELECT p.* FROM alpha_daily_pnl p
+         WHERE p.alpha_account_id = ?
+           AND EXISTS (SELECT 1 FROM alpha_accounts a WHERE a.id = p.alpha_account_id AND a.user_id = ?)
+         ORDER BY p.date DESC LIMIT ?`
+      ).bind(accountId, user.sub, days),
+    ]);
+    if (!owned.results.length) return json({ error: 'Account not found' }, 404);
+    return json(pnl.results);
   }
 
   // POST /api/alpha/:id/daily-pnl (upsert)
   if (dailyPnlMatch && method === 'POST') {
     const accountId = dailyPnlMatch[1];
     const body = await request.json<Record<string, unknown>>();
-    await env.DB.prepare(
+    // The write only happens when the account belongs to the caller
+    // (INSERT ... SELECT ... WHERE EXISTS); 0 changes means not owned → 404.
+    const result = await env.DB.prepare(
       `INSERT INTO alpha_daily_pnl (alpha_account_id, date, pnl, trades_count, best_trade, worst_trade, notes)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
+       SELECT ?, ?, ?, ?, ?, ?, ?
+       WHERE EXISTS (SELECT 1 FROM alpha_accounts WHERE id = ? AND user_id = ?)
        ON CONFLICT(alpha_account_id, date) DO UPDATE SET
        pnl = excluded.pnl, trades_count = excluded.trades_count,
        best_trade = excluded.best_trade, worst_trade = excluded.worst_trade, notes = excluded.notes`
     ).bind(
       accountId, body.date, body.pnl, body.trades_count ?? 0,
-      body.best_trade, body.worst_trade, body.notes ?? null
+      body.best_trade ?? null, body.worst_trade ?? null, body.notes ?? null,
+      accountId, user.sub
     ).run();
+    if (!result.meta.changes) return json({ error: 'Account not found' }, 404);
     return json({ ok: true });
   }
 
