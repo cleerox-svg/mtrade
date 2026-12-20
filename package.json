@@ -8,10 +8,13 @@
     "build:frontend": "cd frontend && npm install && npm run build",
     "db:create": "wrangler d1 create mtrade-db",
     "db:migrate:local": "wrangler d1 migrations apply mtrade-db --local",
-    "db:migrate:remote": "wrangler d1 migrations apply mtrade-db --remote"
+    "db:migrate:remote": "wrangler d1 migrations apply mtrade-db --remote",
+    "test": "node scripts/test.mjs",
+    "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250320.0",
+    "esbuild": "^0.28.2",
     "typescript": "^5.7.0",
     "wrangler": "^4.0.0"
   }
