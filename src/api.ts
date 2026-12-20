@@ -2,6 +2,7 @@ import { Env, JwtPayload } from './types';
 import { sendTestNotification, getUserSettings } from './notifications';
 import { checkTradeCompliance, quickTradeCheck, TradeInput, QuickCheckInput } from './compliance';
 import { invalidateStrategyConfigCache } from './strategy-engine';
+import { isAllowedDiscordWebhookUrl } from './discord-webhook';
 
 type Json = (data: unknown, status?: number) => Response;
 
@@ -1150,6 +1151,19 @@ Respond in this exact JSON format:
   // PUT /api/settings
   if (path === '/api/settings' && method === 'PUT') {
     const body = await request.json<Record<string, unknown>>();
+    // Webhook URL: null/'' clears it; anything else must be a Discord webhook.
+    if (body.discord_webhook_url !== undefined) {
+      const raw = body.discord_webhook_url;
+      if (raw === null || (typeof raw === 'string' && raw.trim() === '')) {
+        body.discord_webhook_url = null;
+      } else if (isAllowedDiscordWebhookUrl(raw)) {
+        body.discord_webhook_url = raw.trim();
+      } else {
+        return json({
+          error: 'discord_webhook_url must be an https://discord.com/api/webhooks/... URL',
+        }, 400);
+      }
+    }
     const fields = [
       'discord_webhook_url', 'discord_enabled',
       'notify_sweep', 'notify_ready', 'notify_execute',
@@ -1200,6 +1214,9 @@ Respond in this exact JSON format:
     const settings = await getUserSettings(env, user.sub);
     if (!settings.discord_webhook_url) {
       return json({ success: false, error: 'No webhook URL configured. Save a webhook URL first.' }, 400);
+    }
+    if (!isAllowedDiscordWebhookUrl(settings.discord_webhook_url)) {
+      return json({ success: false, error: 'Saved webhook URL is not a Discord webhook URL. Save it again.' }, 400);
     }
     try {
       const sent = await sendTestNotification(settings.discord_webhook_url);
