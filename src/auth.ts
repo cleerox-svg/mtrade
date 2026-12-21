@@ -10,7 +10,139 @@ function getRedirectUri(request: Request): string {
   return `${url.origin}/auth/callback`;
 }
 
+export const OAUTH_STATE_COOKIE = 'mtrade_oauth_state';
+const OAUTH_STATE_MAX_AGE_S = 600;
+
+// Scoped to the callback path so the state cookie is only ever sent there.
+function stateCookie(value: string, maxAge: number): string {
+  return `${OAUTH_STATE_COOKIE}=${value}; Path=/auth/callback; HttpOnly; Secure; SameSite=Lax; Max-Age=${maxAge}`;
+}
+const CLEAR_STATE_COOKIE = stateCookie('', 0);
+
+function base64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+/** 256-bit random OAuth state, base64url. */
+export function generateOAuthState(): string {
+  return base64Url(crypto.getRandomValues(new Uint8Array(32)));
+}
+
+/** Constant-time string compare (time depends only on the lengths). */
+export function timingSafeEqualStr(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  const x = enc.encode(a);
+  const y = enc.encode(b);
+  let diff = x.length ^ y.length;
+  const n = Math.max(x.length, y.length);
+  for (let i = 0; i < n; i++) diff |= (x[i] ?? 0) ^ (y[i] ?? 0);
+  return diff === 0;
+}
+
+/** Canonical form for matching and storing emails. */
+export function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+export interface SignInProfile {
+  googleId: string;
+  /** Already normalized with normalizeEmail. */
+  email: string;
+  name: string | null;
+  avatarUrl: string | null;
+  role: string;
+}
+
+type SignInUser = Pick<User, 'id' | 'email' | 'name' | 'role'>;
+type StoredUser = { id: string; google_id: string | null; email: string | null; name: string | null; avatar_url: string | null; role: string | null };
+
+const USER_COLS = 'id, google_id, email, name, avatar_url, role';
+
+/**
+ * Finds or creates the users row for a verified, invited Google sign-in.
+ * Lookup: by google_id (UNIQUE index), else case-insensitively by email
+ * (idx_users_email_nocase; an exact match wins). It never fails on the
+ * UNIQUE(email) constraint: rows that differ only by case can exist (migration
+ * 0015's OR IGNORE skipped them), so an existing row keeps its stored email when
+ * another row already holds the normalized one. The update is skipped when
+ * nothing changed.
+ */
+export async function upsertSignInUser(db: D1Database, p: SignInProfile): Promise<SignInUser | null> {
+  // Two passes: a concurrent first sign-in can win the INSERT race, in which
+  // case the second pass finds its row.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const existing =
+      (await db.prepare(`SELECT ${USER_COLS} FROM users WHERE google_id = ?`).bind(p.googleId).first<StoredUser>()) ??
+      (await db
+        .prepare(
+          `SELECT ${USER_COLS} FROM users WHERE email = ?1 COLLATE NOCASE
+           ORDER BY (email = ?1) DESC, created_at, id LIMIT 1`
+        )
+        .bind(p.email)
+        .first<StoredUser>());
+
+    if (existing) {
+      if (
+        existing.google_id === p.googleId &&
+        existing.email === p.email &&
+        existing.name === p.name &&
+        existing.avatar_url === p.avatarUrl &&
+        existing.role === p.role
+      ) {
+        return { id: existing.id, email: existing.email, name: existing.name ?? '', role: existing.role ?? 'user' };
+      }
+      // One statement, so the conflict check and the write are atomic. The
+      // email moves to the normalized form only if no other row holds it.
+      const updated = await db
+        .prepare(
+          `UPDATE OR IGNORE users SET
+             google_id = ?3,
+             email = CASE WHEN EXISTS (SELECT 1 FROM users WHERE email = ?1 AND id <> ?2) THEN email ELSE ?1 END,
+             name = ?4, avatar_url = ?5, role = ?6
+           WHERE id = ?2
+           RETURNING id, email, name, role`
+        )
+        .bind(p.email, existing.id, p.googleId, p.name, p.avatarUrl, p.role)
+        .first<SignInUser>();
+      if (updated) return updated;
+      continue; // row vanished, or a concurrent sign-in took its google_id
+    }
+
+    const inserted = await db
+      .prepare(
+        `INSERT INTO users (id, google_id, email, name, avatar_url, role)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT DO NOTHING
+         RETURNING id, email, name, role`
+      )
+      .bind(crypto.randomUUID(), p.googleId, p.email, p.name, p.avatarUrl, p.role)
+      .first<SignInUser>();
+    if (inserted) return inserted;
+  }
+  return null;
+}
+
+function readCookie(request: Request, name: string): string | null {
+  const header = request.headers.get('Cookie');
+  if (!header) return null;
+  for (const part of header.split(';')) {
+    const c = part.trim();
+    if (c.startsWith(`${name}=`)) return c.substring(name.length + 1);
+  }
+  return null;
+}
+
+function failure(body: string, status: number, contentType = 'text/plain; charset=utf-8'): Response {
+  return new Response(body, {
+    status,
+    headers: { 'Content-Type': contentType, 'Set-Cookie': CLEAR_STATE_COOKIE },
+  });
+}
+
 export function handleGoogleRedirect(request: Request, env: Env): Response {
+  const state = generateOAuthState();
   const params = new URLSearchParams({
     client_id: env.GOOGLE_CLIENT_ID,
     redirect_uri: getRedirectUri(request),
@@ -18,18 +150,33 @@ export function handleGoogleRedirect(request: Request, env: Env): Response {
     scope: 'email profile',
     access_type: 'offline',
     prompt: 'consent',
+    state,
   });
 
-  return Response.redirect(`${GOOGLE_AUTH_URL}?${params.toString()}`, 302);
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: `${GOOGLE_AUTH_URL}?${params.toString()}`,
+      'Set-Cookie': stateCookie(state, OAUTH_STATE_MAX_AGE_S),
+    },
+  });
 }
 
 export async function handleCallback(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const code = url.searchParams.get('code');
   const error = url.searchParams.get('error');
+  const returnedState = url.searchParams.get('state');
+  const expectedState = readCookie(request, OAUTH_STATE_COOKIE);
+
+  // CSRF / login-CSRF guard: the state Google echoes back must match the
+  // one we set in this browser. Missing on either side is a rejection.
+  if (!returnedState || !expectedState || !timingSafeEqualStr(returnedState, expectedState)) {
+    return failure('Authentication failed', 400);
+  }
 
   if (error || !code) {
-    return new Response('Authentication failed', { status: 400 });
+    return failure('Authentication failed', 400);
   }
 
   // Exchange code for tokens
@@ -46,7 +193,7 @@ export async function handleCallback(request: Request, env: Env): Promise<Respon
   });
 
   if (!tokenRes.ok) {
-    return new Response('Failed to exchange authorization code', { status: 500 });
+    return failure('Failed to exchange authorization code', 500);
   }
 
   const tokens: { access_token: string } = await tokenRes.json();
@@ -57,42 +204,47 @@ export async function handleCallback(request: Request, env: Env): Promise<Respon
   });
 
   if (!profileRes.ok) {
-    return new Response('Failed to fetch user profile', { status: 500 });
+    return failure('Failed to fetch user profile', 500);
   }
 
-  const profile: { id: string; email: string; name: string; picture: string } = await profileRes.json();
+  const profile: {
+    id: string;
+    email?: string;
+    name: string;
+    picture: string;
+    verified_email?: boolean;
+    email_verified?: boolean;
+  } = await profileRes.json();
 
-  // Check if email is allowed
+  // Only a Google-verified address may match the invite list.
+  const verified = profile.verified_email === true || profile.email_verified === true;
+  const email = typeof profile.email === 'string' ? normalizeEmail(profile.email) : '';
+  if (!verified || !email || !profile.id) {
+    return failure(forbiddenPage(), 403, 'text/html; charset=utf-8');
+  }
+
+  // Case-insensitive match (served by idx_allowed_emails_email_nocase) so
+  // invites stored before emails were normalized still work; an exact
+  // lowercase row wins if both spellings exist.
   const allowed = await env.DB.prepare(
-    'SELECT email, role FROM allowed_emails WHERE email = ?'
-  ).bind(profile.email).first<{ email: string; role: string }>();
+    `SELECT email, role FROM allowed_emails WHERE email = ? COLLATE NOCASE
+     ORDER BY (email = ?) DESC LIMIT 1`
+  ).bind(email, email).first<{ email: string; role: string }>();
 
   if (!allowed) {
-    return new Response(forbiddenPage(), {
-      status: 403,
-      headers: { 'Content-Type': 'text/html; charset=utf-8' },
-    });
+    return failure(forbiddenPage(), 403, 'text/html; charset=utf-8');
   }
 
-  // Upsert user
-  const userId = crypto.randomUUID();
-  await env.DB.prepare(`
-    INSERT INTO users (id, google_id, email, name, avatar_url, role)
-    VALUES (?, ?, ?, ?, ?, ?)
-    ON CONFLICT(google_id) DO UPDATE SET
-      email = excluded.email,
-      name = excluded.name,
-      avatar_url = excluded.avatar_url,
-      role = excluded.role
-  `).bind(userId, profile.id, profile.email, profile.name, profile.picture, allowed.role).run();
-
-  // Fetch the upserted user to get the actual id
-  const user = await env.DB.prepare(
-    'SELECT * FROM users WHERE google_id = ?'
-  ).bind(profile.id).first<User>();
+  const user = await upsertSignInUser(env.DB, {
+    googleId: profile.id,
+    email,
+    name: profile.name ?? null,
+    avatarUrl: profile.picture ?? null,
+    role: allowed.role,
+  });
 
   if (!user) {
-    return new Response('Failed to create user', { status: 500 });
+    return failure('Failed to create user', 500);
   }
 
   // Issue JWT
@@ -101,13 +253,10 @@ export async function handleCallback(request: Request, env: Env): Promise<Respon
     env.JWT_SECRET
   );
 
-  return new Response(null, {
-    status: 302,
-    headers: {
-      Location: '/app',
-      'Set-Cookie': `mtrade_session=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${7 * 24 * 60 * 60}`,
-    },
-  });
+  const headers = new Headers({ Location: '/app' });
+  headers.append('Set-Cookie', `mtrade_session=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${7 * 24 * 60 * 60}`);
+  headers.append('Set-Cookie', CLEAR_STATE_COOKIE);
+  return new Response(null, { status: 302, headers });
 }
 
 export function handleLogout(): Response {

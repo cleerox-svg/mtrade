@@ -1,5 +1,5 @@
 import { Env } from './types';
-import { getEnabledWebhookUsers } from './notifications';
+import { getEnabledWebhookUsers, postDiscord } from './notifications';
 
 const RELEVANT_KEYWORDS = [
   'nasdaq', 'nq', 's&p', 'es', 'futures', 'fed', 'fomc',
@@ -147,15 +147,8 @@ async function sendNewsDiscordAlert(
 
   for (const u of users) {
     if (!u.discord_webhook_url || !u.notify_execute) continue;
-    try {
-      await fetch(u.discord_webhook_url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ embeds: [embed] }),
-      });
-    } catch (err) {
-      console.error('News webhook error:', err);
-    }
+    // postDiscord enforces the Discord webhook allowlist; no retry here.
+    await postDiscord(u.discord_webhook_url, { embeds: [embed] }, false);
   }
 }
 

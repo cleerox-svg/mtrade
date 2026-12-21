@@ -1,4 +1,5 @@
 import { Env } from './types';
+import { isAllowedDiscordWebhookUrl } from './discord-webhook';
 import { getComplianceSummary } from './compliance';
 
 // ── User Settings ──
@@ -43,12 +44,19 @@ export async function getEnabledWebhookUsers(env: Env): Promise<UserSettings[]> 
 
 // ── Discord Webhook Helpers ──
 
-async function postDiscord(webhookUrl: string, payload: Record<string, unknown>, retry = true): Promise<boolean> {
+export async function postDiscord(webhookUrl: string, payload: Record<string, unknown>, retry = true): Promise<boolean> {
+  // Re-validate on every send: rows saved before the allowlist existed must
+  // not be fetched.
+  if (!isAllowedDiscordWebhookUrl(webhookUrl)) {
+    console.error('Discord webhook skipped: URL is not a Discord webhook');
+    return false;
+  }
   try {
-    const resp = await fetch(webhookUrl, {
+    const resp = await fetch(webhookUrl.trim(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      redirect: 'manual',
     });
 
     if (!resp.ok) {

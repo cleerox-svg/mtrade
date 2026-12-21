@@ -230,7 +230,7 @@ export default {
 
     return new Response('Not found', { status: 404 });
   },
-  async scheduled(_event: ScheduledEvent, env: Env, _ctx: ExecutionContext): Promise<void> {
+  async scheduled(_controller: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
     try {
       // fetchAndStoreCandles returns the set of (instrument, timeframe)
       // combos that received a new candle this tick. The strategy engine
